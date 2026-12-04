@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets;
 public class App {
 
     public static String getMessage() {
-        return "Hello! Java application deployed using Jenkins CI/CD!";
+        return "Hello!NUX ssolution magesh.com deployed using Jenkins CI/CD!";
     }
 
     public static void main(String[] args) throws Exception {
