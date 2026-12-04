@@ -12,7 +12,7 @@ class AppTest {
         String result = App.getMessage();
 
         assertEquals(
-            "Hello! Java application deployed using Jenkins CI/CD!",
+            "Hello!NUX ssolution magesh.com deployed using Jenkins CI/CD!",
             result
         );
     }
