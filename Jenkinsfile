@@ -15,10 +15,17 @@ pipeline {
 
     stages {
 
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo 'GitHub source downloaded'
+            }
+        }
+
         stage('Build and Test') {
             steps {
-                echo 'Building Java application and running JUnit tests'
-                bat '"%MAVEN%" clean package'
+                echo 'Building application and running JUnit tests'
+                bat '"%MAVEN%" -B clean verify'
             }
         }
 
@@ -30,12 +37,10 @@ pipeline {
                     $deploy = $env:DEPLOY
                     $jar = Join-Path $deploy "app.jar"
                     $pidFile = Join-Path $deploy "app.pid"
-                    $appLog = Join-Path $deploy "app.log"
-                    $errorLog = Join-Path $deploy "error.log"
 
                     New-Item -ItemType Directory -Force $deploy | Out-Null
 
-                    # Find and stop only the previous copy of this application
+                    # Stop only the previous copy of this application
                     $oldApps = Get-CimInstance Win32_Process |
                         Where-Object {
                             ($_.Name -eq "java.exe" -or $_.Name -eq "javaw.exe") -and
@@ -46,34 +51,33 @@ pipeline {
                             ) -ge 0
                         }
 
-                    foreach ($oldApp in $oldApps) {
-                        Write-Host "Stopping previous application PID: $($oldApp.ProcessId)"
-                        Stop-Process -Id $oldApp.ProcessId -Force
+                    foreach ($app in $oldApps) {
+                        Write-Host "Stopping old application PID: $($app.ProcessId)"
+                        Stop-Process -Id $app.ProcessId -Force
                     }
 
                     Start-Sleep -Seconds 2
 
-                    # Confirm port 8081 is available
-                    $listeners = Get-NetTCPConnection `
+                    # Check whether port 8081 is free
+                    $listener = Get-NetTCPConnection `
                         -LocalPort ([int]$env:APP_PORT) `
                         -State Listen `
                         -ErrorAction SilentlyContinue
 
-                    if ($listeners) {
-                        $busyPids = $listeners.OwningProcess -join ", "
-                        throw "Port 8081 is already occupied by PID: $busyPids"
+                    if ($listener) {
+                        throw "Port 8081 is already in use. PID: $($listener.OwningProcess -join ', ')"
                     }
 
-                    # Copy newly built JAR
+                    # Copy new JAR
                     $source = Join-Path $env:WORKSPACE "target\\java-jenkins-cicd-1.0.0.jar"
 
                     if (!(Test-Path $source)) {
-                        throw "Built JAR not found: $source"
+                        throw "Build JAR not found: $source"
                     }
 
                     Copy-Item $source $jar -Force
 
-                    # Find Java and Javaw executables
+                    # Find Java installation
                     $java = (Get-Command java.exe -ErrorAction Stop).Source
                     $javaw = Join-Path (Split-Path $java) "javaw.exe"
 
@@ -81,43 +85,46 @@ pipeline {
                         throw "javaw.exe not found: $javaw"
                     }
 
-                    # Clear previous logs
-                    Remove-Item $appLog, $errorLog -Force -ErrorAction SilentlyContinue
+                    # Launch Java as an independent Windows process
+                    $command = "`"$javaw`" -jar `"$jar`""
 
-                    # Launch application without a console window
-                    $process = Start-Process `
-                        -FilePath $javaw `
-                        -ArgumentList "-jar `"$jar`"" `
-                        -WorkingDirectory $deploy `
-                        -WindowStyle Hidden `
-                        -RedirectStandardOutput $appLog `
-                        -RedirectStandardError $errorLog `
-                        -PassThru
+                    $result = Invoke-CimMethod `
+                        -ClassName Win32_Process `
+                        -MethodName Create `
+                        -Arguments @{
+                            CommandLine = $command
+                            CurrentDirectory = $deploy
+                        }
 
-                    Set-Content $pidFile $process.Id
+                    if ($result.ReturnValue -ne 0) {
+                        throw "Windows could not start Java. Return code: $($result.ReturnValue)"
+                    }
 
-                    Write-Host "Java application started. PID: $($process.Id)"
+                    $newPid = $result.ProcessId
+                    Set-Content $pidFile $newPid
 
-                    # Wait for website to become available
+                    Write-Host "Java application started. PID: $newPid"
+
+                    # Wait for website health check
                     $healthy = $false
 
-                    for ($i = 1; $i -le 15; $i++) {
+                    for ($i = 1; $i -le 20; $i++) {
 
-                        Start-Sleep -Seconds 2
-                        $process.Refresh()
+                        Start-Sleep -Seconds 1
 
-                        if ($process.HasExited) {
-                            Write-Host "Application error log:"
-                            Get-Content $errorLog -ErrorAction SilentlyContinue
+                        $running = Get-CimInstance Win32_Process `
+                            -Filter "ProcessId = $newPid" `
+                            -ErrorAction SilentlyContinue
 
-                            throw "Java application exited unexpectedly"
+                        if (!$running) {
+                            throw "Java process stopped unexpectedly. PID: $newPid"
                         }
 
                         try {
                             $response = Invoke-WebRequest `
                                 -Uri "http://localhost:$env:APP_PORT" `
                                 -UseBasicParsing `
-                                -TimeoutSec 3
+                                -TimeoutSec 2
 
                             if ($response.StatusCode -eq 200) {
                                 $healthy = $true
@@ -126,19 +133,16 @@ pipeline {
                             }
                         }
                         catch {
-                            Write-Host "Waiting for application... attempt $i"
+                            Write-Host "Waiting for website... attempt $i"
                         }
                     }
 
                     if (!$healthy) {
-                        throw "Website health check failed on port 8081"
+                        throw "Application started but website health check failed"
                     }
 
                     Write-Host "Java application deployed successfully!"
-                    Write-Host "Deployment stage completed."
-
-                    # Explicitly finish the PowerShell process
-                    exit 0
+                    Write-Host "Deployment completed."
                 '''
             }
         }
@@ -150,7 +154,7 @@ pipeline {
         }
 
         failure {
-            echo 'PIPELINE FAILED - CHECK CONSOLE OUTPUT AND ERROR LOGS'
+            echo 'DEPLOYMENT FAILED - CHECK CONSOLE OUTPUT'
         }
 
         always {
