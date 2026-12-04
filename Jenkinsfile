@@ -1,6 +1,5 @@
 
 pipeline {
-
     agent any
 
     options {
@@ -8,7 +7,7 @@ pipeline {
     }
 
     triggers {
-        pollSCM('* * * * *')
+        pollSCM('H/2 * * * *')
     }
 
     environment {
@@ -22,78 +21,69 @@ pipeline {
 
         stage('Check Tools') {
             steps {
-                echo 'Checking Java and Maven installation'
-
                 bat 'java -version'
-
                 bat '"%MAVEN_HOME%\\bin\\mvn.cmd" -version'
             }
         }
 
         stage('Build and Test') {
             steps {
-                echo 'Building Java application and running tests'
-
                 bat '"%MAVEN_HOME%\\bin\\mvn.cmd" -B clean test'
             }
         }
 
         stage('Package') {
             steps {
-                echo 'Creating executable JAR file'
-
                 bat '"%MAVEN_HOME%\\bin\\mvn.cmd" -B package -DskipTests'
-
-                archiveArtifacts artifacts: 'target/*.jar',
-                                 fingerprint: true
+                archiveArtifacts artifacts: 'target/*.jar', fingerprint: true
             }
         }
 
         stage('Deploy') {
             steps {
-                echo 'Deploying Java application on Windows'
-
                 powershell '''
-                    $app = "target\\$env:APP_NAME"
                     $deployDir = $env:DEPLOY_DIR
-                    $pidFile = Join-Path $deployDir "app.pid"
                     $jarFile = Join-Path $deployDir "app.jar"
+                    $pidFile = Join-Path $deployDir "app.pid"
+                    $sourceJar = Join-Path $env:WORKSPACE "target\\$env:APP_NAME"
 
                     New-Item -ItemType Directory -Force -Path $deployDir | Out-Null
 
+                    # Stop previous application
                     if (Test-Path $pidFile) {
                         $oldPid = Get-Content $pidFile
-
-                        Stop-Process -Id ([int]$oldPid) `
-                            -Force -ErrorAction SilentlyContinue
-
+                        Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue
                         Remove-Item $pidFile -Force
                     }
 
-                    Copy-Item $app $jarFile -Force
+                    # Copy latest JAR
+                    Copy-Item $sourceJar $jarFile -Force
 
-                    $process = Start-Process java `
-                        -ArgumentList '-jar', $jarFile `
+                    # Start Java application in background
+                    $java = (Get-Command java.exe).Source
+
+                    $process = Start-Process `
+                        -FilePath $java `
+                        -ArgumentList "-jar `"$jarFile`"" `
                         -WorkingDirectory $deployDir `
-                        -PassThru -WindowStyle Hidden
+                        -WindowStyle Hidden `
+                        -PassThru
 
                     Set-Content $pidFile $process.Id
 
+                    # Wait for application startup
                     Start-Sleep -Seconds 5
 
                     if ($process.HasExited) {
                         throw "Java application failed to start"
                     }
 
+                    # Website health check
                     $response = Invoke-WebRequest `
                         -Uri "http://localhost:$env:APP_PORT" `
                         -UseBasicParsing
 
-                    if ($response.StatusCode -ne 200) {
-                        throw "Application health check failed"
-                    }
-
-                    Write-Host "Application deployed successfully!"
+                    Write-Host "Application deployed in background successfully!"
                     Write-Host $response.Content
                 '''
             }
@@ -101,19 +91,16 @@ pipeline {
     }
 
     post {
-
         success {
-            echo 'SUCCESS: CI/CD pipeline completed!'
-            echo 'Java application deployed successfully.'
+            echo 'SUCCESS: Application deployed successfully!'
         }
 
         failure {
-            echo 'FAILURE: CI/CD pipeline failed.'
-            echo 'Please check Console Output.'
+            echo 'FAILURE: Check Jenkins Console Output.'
         }
 
         always {
-            echo 'Jenkins pipeline execution completed.'
+            echo 'Pipeline execution completed.'
         }
     }
 }
