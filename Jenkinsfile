@@ -4,6 +4,7 @@ pipeline {
 
     options {
         timestamps()
+        disableConcurrentBuilds()
     }
 
     environment {
@@ -14,24 +15,10 @@ pipeline {
 
     stages {
 
-        stage('Checkout') {
+        stage('Build and Test') {
             steps {
-                echo 'Downloading source code from GitHub'
-                checkout scm
-            }
-        }
-
-        stage('Build') {
-            steps {
-                echo 'Building Java application'
+                echo 'Building Java application and running JUnit tests'
                 bat '"%MAVEN%" clean package'
-            }
-        }
-
-        stage('Test') {
-            steps {
-                echo 'Running JUnit tests'
-                bat '"%MAVEN%" test'
             }
         }
 
@@ -41,75 +28,117 @@ pipeline {
                     $ErrorActionPreference = "Stop"
 
                     $deploy = $env:DEPLOY
-                    $jar = "$deploy\\app.jar"
-                    $source = "$env:WORKSPACE\\target\\java-jenkins-cicd-1.0.0.jar"
+                    $jar = Join-Path $deploy "app.jar"
+                    $pidFile = Join-Path $deploy "app.pid"
+                    $appLog = Join-Path $deploy "app.log"
+                    $errorLog = Join-Path $deploy "error.log"
 
                     New-Item -ItemType Directory -Force $deploy | Out-Null
 
-                    # Stop previous application if its PID is recorded
-                    $pidFile = "$deploy\\app.pid"
-
-                    if (Test-Path $pidFile) {
-                        $oldPid = Get-Content $pidFile
-
-                        if ($oldPid -match '^\\d+$') {
-                            $oldProcess = Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue
-
-                            if ($oldProcess -and $oldProcess.ProcessName -eq "java") {
-                                Stop-Process -Id ([int]$oldPid) -Force
-                                Start-Sleep -Seconds 2
-                            }
+                    # Find and stop only the previous copy of this application
+                    $oldApps = Get-CimInstance Win32_Process |
+                        Where-Object {
+                            ($_.Name -eq "java.exe" -or $_.Name -eq "javaw.exe") -and
+                            $_.CommandLine -and
+                            $_.CommandLine.IndexOf(
+                                $jar,
+                                [System.StringComparison]::OrdinalIgnoreCase
+                            ) -ge 0
                         }
 
-                        Remove-Item $pidFile -Force
+                    foreach ($oldApp in $oldApps) {
+                        Write-Host "Stopping previous application PID: $($oldApp.ProcessId)"
+                        Stop-Process -Id $oldApp.ProcessId -Force
                     }
 
-                    # Copy the newly built JAR
+                    Start-Sleep -Seconds 2
+
+                    # Confirm port 8081 is available
+                    $listeners = Get-NetTCPConnection `
+                        -LocalPort ([int]$env:APP_PORT) `
+                        -State Listen `
+                        -ErrorAction SilentlyContinue
+
+                    if ($listeners) {
+                        $busyPids = $listeners.OwningProcess -join ", "
+                        throw "Port 8081 is already occupied by PID: $busyPids"
+                    }
+
+                    # Copy newly built JAR
+                    $source = Join-Path $env:WORKSPACE "target\\java-jenkins-cicd-1.0.0.jar"
+
+                    if (!(Test-Path $source)) {
+                        throw "Built JAR not found: $source"
+                    }
+
                     Copy-Item $source $jar -Force
 
-                    # Find Java executable
-                    $java = (Get-Command java.exe).Source
+                    # Find Java and Javaw executables
+                    $java = (Get-Command java.exe -ErrorAction Stop).Source
+                    $javaw = Join-Path (Split-Path $java) "javaw.exe"
 
-                    # Start application in background and capture logs
+                    if (!(Test-Path $javaw)) {
+                        throw "javaw.exe not found: $javaw"
+                    }
+
+                    # Clear previous logs
+                    Remove-Item $appLog, $errorLog -Force -ErrorAction SilentlyContinue
+
+                    # Launch application without a console window
                     $process = Start-Process `
-                        -FilePath $java `
+                        -FilePath $javaw `
                         -ArgumentList "-jar `"$jar`"" `
                         -WorkingDirectory $deploy `
-                        -RedirectStandardOutput "$deploy\\app.log" `
-                        -RedirectStandardError "$deploy\\error.log" `
+                        -WindowStyle Hidden `
+                        -RedirectStandardOutput $appLog `
+                        -RedirectStandardError $errorLog `
                         -PassThru
 
                     Set-Content $pidFile $process.Id
 
-                    Start-Sleep -Seconds 5
+                    Write-Host "Java application started. PID: $($process.Id)"
 
-                    # Check whether Java is still running
-                    $process.Refresh()
+                    # Wait for website to become available
+                    $healthy = $false
 
-                    if ($process.HasExited) {
-                        Write-Host "Application startup failed"
-                        Write-Host "Java error log:"
-                        Get-Content "$deploy\\error.log" -ErrorAction SilentlyContinue
-                        Write-Host "Application output:"
-                        Get-Content "$deploy\\app.log" -ErrorAction SilentlyContinue
-                        throw "Java application stopped unexpectedly"
+                    for ($i = 1; $i -le 15; $i++) {
+
+                        Start-Sleep -Seconds 2
+                        $process.Refresh()
+
+                        if ($process.HasExited) {
+                            Write-Host "Application error log:"
+                            Get-Content $errorLog -ErrorAction SilentlyContinue
+
+                            throw "Java application exited unexpectedly"
+                        }
+
+                        try {
+                            $response = Invoke-WebRequest `
+                                -Uri "http://localhost:$env:APP_PORT" `
+                                -UseBasicParsing `
+                                -TimeoutSec 3
+
+                            if ($response.StatusCode -eq 200) {
+                                $healthy = $true
+                                Write-Host "Website HTTP Status: 200"
+                                break
+                            }
+                        }
+                        catch {
+                            Write-Host "Waiting for application... attempt $i"
+                        }
                     }
 
-                    # Check website response
-                    try {
-                        $response = Invoke-WebRequest `
-                            -Uri "http://localhost:$env:APP_PORT" `
-                            -UseBasicParsing `
-                            -TimeoutSec 10
-
-                        Write-Host "Website HTTP Status: $($response.StatusCode)"
-                    }
-                    catch {
-                        Write-Host "Website health check failed"
-                        throw
+                    if (!$healthy) {
+                        throw "Website health check failed on port 8081"
                     }
 
                     Write-Host "Java application deployed successfully!"
+                    Write-Host "Deployment stage completed."
+
+                    # Explicitly finish the PowerShell process
+                    exit 0
                 '''
             }
         }
@@ -121,7 +150,7 @@ pipeline {
         }
 
         failure {
-            echo 'PIPELINE FAILED. CHECK CONSOLE OUTPUT AND DEPLOY LOGS.'
+            echo 'PIPELINE FAILED - CHECK CONSOLE OUTPUT AND ERROR LOGS'
         }
 
         always {
