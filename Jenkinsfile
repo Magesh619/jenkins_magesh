@@ -1,49 +1,71 @@
 
-stage('Deploy') {
-    steps {
-        powershell '''
-            $deployDir = $env:DEPLOY_DIR
-            $jarFile = Join-Path $deployDir "app.jar"
-            $pidFile = Join-Path $deployDir "app.pid"
-            $sourceJar = Join-Path $env:WORKSPACE "target\\$env:APP_NAME"
+pipeline {
+    agent any
 
-            New-Item -ItemType Directory -Force -Path $deployDir | Out-Null
+    environment {
+        MAVEN = 'C:\\tools\\apache-maven\\apache-maven-3.10.2\\bin\\mvn.cmd'
+        DEPLOY = 'C:\\DevOps\\deploy'
+    }
 
-            # Stop previous application
-            if (Test-Path $pidFile) {
-                $oldPid = Get-Content $pidFile
-                Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue
-                Remove-Item $pidFile -Force
+    stages {
+
+        stage('Build') {
+            steps {
+                bat '"%MAVEN%" clean package'
             }
+        }
 
-            # Copy new JAR
-            Copy-Item $sourceJar $jarFile -Force
+        stage('Deploy') {
+            steps {
+                powershell '''
+                    $deploy = $env:DEPLOY
+                    $jar = "$deploy\\app.jar"
+                    $source = "$env:WORKSPACE\\target\\java-jenkins-cicd-1.0.0.jar"
 
-            # Start Java application in background
-            $java = (Get-Command java.exe).Source
+                    New-Item -ItemType Directory -Force $deploy | Out-Null
 
-            $process = Start-Process -FilePath $java `
-                -ArgumentList '-jar', $jarFile `
-                -WorkingDirectory $deployDir `
-                -WindowStyle Hidden `
-                -PassThru
+                    # Stop old application
+                    if (Test-Path "$deploy\\app.pid") {
+                        $oldPid = Get-Content "$deploy\\app.pid"
+                        Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue
+                    }
 
-            Set-Content $pidFile $process.Id
+                    # Copy new application
+                    Copy-Item $source $jar -Force
 
-            Start-Sleep -Seconds 5
+                    # Start application in background
+                    $java = (Get-Command java.exe).Source
 
-            if ($process.HasExited) {
-                throw "Application failed to start"
+                    $process = Start-Process -FilePath $java `
+                        -ArgumentList '-jar', $jar `
+                        -WorkingDirectory $deploy `
+                        -WindowStyle Hidden `
+                        -PassThru
+
+                    Set-Content "$deploy\\app.pid" $process.Id
+
+                    Start-Sleep -Seconds 5
+
+                    if ($process.HasExited) {
+                        throw "Java application failed to start"
+                    }
+
+                    # Check website
+                    Invoke-WebRequest http://localhost:8081 -UseBasicParsing
+
+                    Write-Host "Website deployed successfully!"
+                '''
             }
+        }
+    }
 
-            # Verify website
-            $response = Invoke-WebRequest `
-                -Uri "http://localhost:$env:APP_PORT" `
-                -UseBasicParsing `
-                -TimeoutSec 10
+    post {
+        success {
+            echo 'BUILD AND DEPLOY SUCCESS!'
+        }
 
-            Write-Host "Deployment successful!"
-            Write-Host $response.Content
-        '''
+        failure {
+            echo 'PIPELINE FAILED - CHECK CONSOLE OUTPUT'
+        }
     }
 }
